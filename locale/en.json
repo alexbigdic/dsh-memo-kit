@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Memos",
+    "description": "A durable memo list for work items, with reminders that pop up in the GUI when due. Say “remind me tomorrow at 3pm to…” in chat and the agent records it automatically; due reminders appear as a popup with Got it / Snooze / Done. Adds a Memos entry to the sidebar for the full list: add, edit, complete, delete, and a test reminder. Records stay on this machine in DSH_HOME/memo/memos.json, and reminders pop up only while the GUI page is open."
+  }
+}

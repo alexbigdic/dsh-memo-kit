@@ -1,0 +1,51 @@
+{
+  "name": "dsh-memo-kit",
+  "version": "1.0.0",
+  "description": "Memo list and reminders inside DeepSeek Harness: chat statements become saved memos, a due reminder pops up in the Web GUI, and the sidebar panel manages the list.",
+  "type": "module",
+  "license": "MIT",
+  "author": "alexbigdic",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexbigdic/dsh-memo-kit.git"
+  },
+  "homepage": "https://github.com/alexbigdic/dsh-memo-kit#readme",
+  "bugs": {
+    "url": "https://github.com/alexbigdic/dsh-memo-kit/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "memo",
+    "reminder",
+    "notes",
+    "sidebar"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib/core.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "^0.2.3-alpha.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

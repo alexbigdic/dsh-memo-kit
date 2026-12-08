@@ -1,0 +1,9 @@
+# dsh-memo-kit — a durable memo list plus reminders.
+#
+# One Host row owns the store, the memo_* tools, chat capture, and the /memo/api
+# routes; the package's Client module renders the sidebar entry, the manager
+# page, and the popup layer.
+- insert:
+    - id: memo
+      name: dsh-memo-kit
+      config: {}
