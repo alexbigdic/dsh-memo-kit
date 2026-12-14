@@ -210,6 +210,24 @@ await test('session capture ignores subagent sessions and commands', () => {
   assert.equal(after, before)
 })
 
+await test('session capture ignores messages that merely mention record words', () => {
+  const handler = listeners.get('session/event')
+  const before = JSON.parse(readFileSync(join(dir, 'memo', 'memos.json'), 'utf8')).items.length
+  const junk = [
+    '1、没有对话记录\n2、左侧会话列表和输入框应该钉住',
+    '后端反馈有些记录没 time 字段，排查下原因',
+    '明早查，后续每天早上查一次，结果通过‘备忘录’提醒我',
+  ]
+  for (const text of junk) {
+    handler({ id: 'session-3', header: {} }, {
+      type: 'user/message',
+      data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] },
+    })
+  }
+  const after = JSON.parse(readFileSync(join(dir, 'memo', 'memos.json'), 'utf8')).items.length
+  assert.equal(after, before)
+})
+
 await test('GET /memo/api/state returns the snapshot', async () => {
   const route = routes[0]
   const response = fakeResponse()

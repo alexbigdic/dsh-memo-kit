@@ -30,8 +30,8 @@ const MAX_BODY_BYTES = 64 * 1024
 
 /** Model-facing rules for the memo tools. */
 const PROMPT_TEXT = `## Memo list and reminders
-A durable memo list records the user's work items and reminders; the \`memo_*\` tools read and write it.
-- Call \`memo_add\` as soon as the user asks you to remember something, track a task, plan a follow-up, or be reminded. Do not ask for confirmation first.
+A durable memo list records only the user's explicit work items and reminders; the \`memo_*\` tools read and write it.
+- Call \`memo_add\` only when the user explicitly asks you to remember something, add a memo, or be reminded. Do not create memos from ordinary requests, task plans, progress reports, or your own summaries.
 - Pass the user's own time words to \`remind_at\` (\`明天下午三点\`, \`30分钟后\`, \`2026-12-09T09:00:00+08:00\`); the Host parses natural language and pops the reminder up in the GUI when it is due. Without a time the item is a plain memo.
 - Call \`memo_list\` before answering questions about pending items, and \`memo_update\` or \`memo_remove\` when the user completes, changes, or drops one.
 - Record one item per distinct thing, keep \`text\` short and self-contained, and never store passwords, tokens, or other secrets.`
@@ -129,7 +129,7 @@ const TEXT_OUTPUT = {
 function toolAdd(store) {
   return {
     name: 'memo_add',
-    description: 'Record one memo or reminder in the user\'s durable memo list. Use it as soon as the user asks you to remember something, track a work item, or be reminded; do not ask for confirmation first. Returns the stored item id and fields.',
+    description: 'Record one memo or reminder in the user\'s durable memo list. Use it only when the user explicitly asks you to remember something, add a memo, or be reminded; never from ordinary requests, task plans, or progress reports. Returns the stored item id and fields.',
     parameters: {
       type: 'object',
       properties: {

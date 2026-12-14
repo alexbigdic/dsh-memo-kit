@@ -149,6 +149,48 @@ test('ignores commands and code blocks', () => {
   assert.equal(detectCapture('提醒我明天9点\n```js\nconsole.log(1)\n```', Date.now()), null)
 })
 
+test('ignores incidental trigger words inside ordinary messages', () => {
+  const now = local(2026, 12, 8, 19, 0).getTime()
+  assert.equal(detectCapture('1、没有对话记录\n2、左侧会话列表和输入框应该钉住', now), null)
+  assert.equal(detectCapture('后端反馈有些记录没 time 字段，排查下原因', now), null)
+  assert.equal(detectCapture('记录显示昨天有 3 个错误', now), null)
+  assert.equal(detectCapture('明早查，后续每天早上查一次，结果通过‘备忘录’提醒我', now), null)
+})
+
+test('ignores long task prompts that mention 记录 or 变更记录', () => {
+  const now = local(2026, 12, 8, 19, 0).getTime()
+  const prompt = '你是代码项目的文档整理助手。项目根目录：/repo，文档在 docs/ 下。\n'
+    + '第一步只做侦察，禁止修改文件：\n'
+    + '1. 递归列出 docs/ 下所有文件并记录最后修改时间 10:00。\n'
+    + '2. 变更记录（changelog / release notes）归入记录类。'
+  assert.equal(detectCapture(prompt, now), null)
+})
+
+test('requires the trigger to open the message, after an optional lead-in', () => {
+  const now = local(2026, 12, 8, 19, 0).getTime()
+  const lead = detectCapture('对了，提醒我明天9点开会', now)
+  assert.ok(lead)
+  assert.equal(lead.kind, 'reminder')
+  assert.equal(lead.text, '明天9点开会')
+  const timeFirst = detectCapture('明天下午3点提醒我开会', now)
+  assert.ok(timeFirst)
+  assert.equal(timeFirst.kind, 'reminder')
+  assert.equal(new Date(timeFirst.dueAt).getHours(), 15)
+  assert.match(timeFirst.text, /开会/)
+})
+
+test('does not capture overlong auto memo bodies', () => {
+  assert.equal(detectCapture(`帮我记一下：${'内容'.repeat(200)}`, Date.now()), null)
+})
+
+test('treats a reminder request without a time as a plain memo', () => {
+  const captured = detectCapture('提醒我买牛奶', Date.now())
+  assert.ok(captured)
+  assert.equal(captured.kind, 'memo')
+  assert.equal(captured.dueAt, null)
+  assert.equal(captured.text, '买牛奶')
+})
+
 test('detects English reminders', () => {
   const captured = detectCapture('remind me to ping the vendor in 2 hours', Date.now())
   assert.ok(captured)

@@ -5,11 +5,15 @@ GUI when they are due.
 
 ## What it does
 
-- **Records from chat automatically.** When a message asks to remember something
-  or set a reminder (`提醒我…`, `帮我记一下…`, `记得…`, `remind me…`,
-  `don't forget…`), the Host captures it without asking; a time in the message
-  (`明天下午三点`, `周五上午10点`, `30分钟后`, `2026-12-09 09:00`) becomes the
-  reminder instant.
+- **Records from chat automatically (explicit requests only).** The Host captures
+  a message only when it opens with a memo/reminder request (`提醒我…`,
+  `帮我记一下…`, `记得…` with a time, `remind me…`, `don't forget…`), optionally
+  after a short lead-in or a time phrase (`明天下午三点提醒我开会`). Keywords that
+  merely appear inside a longer task prompt (for example `变更记录` or
+  `结果通过备忘录提醒我`) are ignored, and the captured body is capped at 300
+  characters. A time in the request (`明天下午三点`, `周五上午10点`, `30分钟后`,
+  `2026-12-09 09:00`) becomes the reminder instant; without a time the item is a
+  plain memo.
 - **Reminders pop up.** While the GUI page is open, a reminder appears as a popup
   above every column once its instant has passed (**知道了 / 推迟 10 分钟 /
   完成**). Future reminders stay hidden until then; missed ones reappear the next
@@ -60,7 +64,10 @@ The row accepts optional settings in `cordis.patch.yml`:
 
 - Reminders pop up only while the DSH Web GUI is open; there is no background
   scheduler or system tray integration.
-- Chat capture is conservative: it requires an explicit trigger phrase, ignores
-  command lines and messages containing code fences, and never stores secrets.
+- Chat capture is conservative: the trigger must open the message (after an
+  optional lead-in/time phrase), incidental keywords in the middle or end of a
+  message never capture, command lines and messages containing code fences are
+  ignored, bodies over 300 characters are not auto-captured, and secrets are
+  never stored. Use the `memo_add` tool for anything longer or more deliberate.
 - Times are parsed in the Host's local time zone. A time that cannot be
   understood is left out; the item is still recorded as a memo.
