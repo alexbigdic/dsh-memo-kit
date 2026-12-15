@@ -16,14 +16,35 @@ async function test(name, fn) {
   }
 }
 
+/** Visit every element in a rendered tree, descending through children arrays. */
+function walk(tree, visit) {
+  if (tree === null || tree === undefined) return
+  if (Array.isArray(tree)) {
+    for (const child of tree) walk(child, visit)
+    return
+  }
+  if (typeof tree !== 'object') return
+  visit(tree)
+  if (tree.props !== undefined) walk(tree.props.children, visit)
+}
+
 /* ------------------------------------------------------ environment stubs -- */
 
 const loaded = []
+const dispatched = []
 globalThis.window = {
   __ModuleLoader__: { load: definition => loaded.push(definition) },
   addEventListener() {},
   removeEventListener() {},
   focus() {},
+  getSelection: () => ({ toString: () => '选中的页面文字' }),
+  dispatchEvent: event => { dispatched.push(event); return true },
+  CustomEvent: class CustomEvent {
+    constructor(type, init) {
+      this.type = type
+      this.detail = init?.detail
+    }
+  },
 }
 globalThis.document = {
   baseURI: 'http://127.0.0.1:3080/',
@@ -103,6 +124,8 @@ await test('module injects the Client services it uses', () => {
 const registrations = []
 const dictionaries = []
 const disposers = []
+const shortcuts = []
+const selectedPanels = []
 const ctx = {
   effect(execute) {
     const disposer = execute()
@@ -132,6 +155,22 @@ const ctx = {
       return () => {}
     },
   },
+  inject(_services, callback) {
+    return callback({
+      effect: this.effect.bind(this),
+      shortcuts: {
+        register(definition) {
+          shortcuts.push(definition)
+          return () => {}
+        },
+      },
+      layout: {
+        selectPanel(panelId) {
+          selectedPanels.push(panelId)
+        },
+      },
+    })
+  },
 }
 
 module.apply(ctx)
@@ -148,7 +187,7 @@ await test('registers zh and en dictionaries', () => {
 
 await test('registers the sidebar row, the main page and the popup layer', () => {
   const names = registrations.map(entry => entry.options.name).sort()
-  assert.deepEqual(names, ['main', 'shell.overlay', 'sidebar.panellist'])
+  assert.deepEqual(names, ['main', 'shell.overlay', 'sidebar.panellist', 'sidebar.panellist.trailing'])
   const sidebar = registrations.find(entry => entry.options.name === 'sidebar.panellist')
   assert.equal(sidebar.options.id, 'memo')
   assert.equal(typeof sidebar.options.label, 'function')
@@ -157,6 +196,9 @@ await test('registers the sidebar row, the main page and the popup layer', () =>
   assert.equal(page.options.key, 'memo')
   const overlay = registrations.find(entry => entry.options.name === 'shell.overlay')
   assert.equal(overlay.options.id, 'memo-popups')
+  const badge = registrations.find(entry => entry.options.name === 'sidebar.panellist.trailing')
+  assert.equal(badge.options.id, 'memo')
+  assert.equal(badge.component({ view: page.options.inject().view, wide: true, active: false }), null)
 })
 
 await test('the view polls the Host API and exposes state', async () => {
@@ -233,6 +275,126 @@ await test('the popup layer renders a due reminder and hides when empty', async 
   const serialized = JSON.stringify(tree)
   assert.match(serialized, /三点跟王总开会/)
   assert.match(serialized, /dsh-memo-toast/)
+})
+
+await test('the sidebar badge counts due reminders and the popup offers capture undo', async () => {
+  apiState = {
+    ...apiState,
+    counts: { open: 1, due: 1, done: 0, deleted: 0 },
+    capture: {
+      id: 'm_capture',
+      at: Date.now(),
+      dismissedAt: null,
+      item: { id: 'm_capture', text: '自动捕获的备忘', tags: [] },
+    },
+  }
+  const overlay = registrations.find(entry => entry.options.name === 'shell.overlay')
+  const view = overlay.options.inject().view
+  await view.refresh()
+  const badge = registrations.find(entry => entry.options.name === 'sidebar.panellist.trailing')
+  const badgeTree = badge.component({ view, wide: true, active: false })
+  assert.equal(badgeTree.props.children[0], '1')
+  const popup = overlay.component({ view, t: key => key })
+  const serialized = JSON.stringify(popup)
+  assert.match(serialized, /自动捕获的备忘/)
+  assert.match(serialized, /captureUndo/)
+})
+
+await test('registers the quick-add shortcut and seeds the composer with selected text', () => {
+  assert.equal(shortcuts.length, 1)
+  const shortcut = shortcuts[0]
+  assert.equal(shortcut.id, 'memo.quickAdd')
+  assert.deepEqual(shortcut.regions, ['page'])
+  assert.deepEqual(shortcut.modals, [])
+  assert.deepEqual(Object.keys(shortcut.defaults).sort(), [
+    'desktop:linux',
+    'desktop:macos',
+    'desktop:windows',
+    'web:linux',
+    'web:macos',
+    'web:windows',
+  ])
+  for (const binding of Object.values(shortcut.defaults)) {
+    assert.equal(binding.code, 'KeyM')
+    assert.deepEqual(binding.modifiers, ['primary', 'shift'])
+  }
+  const resolved = shortcut.resolve({})
+  assert.equal(resolved.status, 'handled')
+  resolved.run()
+  assert.deepEqual(selectedPanels, ['memo'])
+  const event = dispatched.find(candidate => candidate.type === 'dsh-memo:quick-add')
+  assert.ok(event)
+  assert.equal(event.detail.seed, '选中的页面文字')
+})
+
+await test('the manager page lists soft-deleted records with a restore action', async () => {
+  apiState = {
+    ...apiState,
+    counts: { open: 1, due: 0, done: 0, deleted: 1 },
+    trash: [{ id: 'm_trash', text: '已删除的旧备忘', tags: [], deletedAt: Date.now() }],
+  }
+  const page = registrations.find(entry => entry.options.name === 'main')
+  const view = page.options.inject().view
+  await view.refresh()
+  const tree = page.component({ view, t: key => key })
+  const serialized = JSON.stringify(tree)
+  assert.match(serialized, /sectionTrash/)
+  assert.match(serialized, /已删除的旧备忘/)
+  assert.match(serialized, /deletedLabel/)
+  assert.match(serialized, /"restore"/)
+})
+
+await test('the page uses the custom picker and listbox instead of native controls', async () => {
+  const page = registrations.find(entry => entry.options.name === 'main')
+  const view = page.options.inject().view
+  await view.refresh()
+  const tree = page.component({ view, t: key => key })
+  const components = []
+  walk(tree, node => { if (typeof node.type === 'function') components.push(node) })
+  const names = components.map(node => node.type.name)
+  assert.ok(names.includes('DateTimeField'), 'composer uses the custom date-time field')
+  assert.ok(names.includes('Select'), 'composer uses the custom listbox')
+  let native = 0
+  walk(tree, node => {
+    if (node.type === 'select') native += 1
+    if (node.type === 'input' && node.props?.type === 'datetime-local') native += 1
+  })
+  assert.equal(native, 0, 'no native select or datetime-local input remains')
+  for (const node of components) {
+    const rendered = node.type({ ...node.props, t: key => key })
+    assert.equal(rendered.type, 'div')
+  }
+})
+
+await test('the popup snooze control is the custom listbox too', async () => {
+  apiState = {
+    ...apiState,
+    due: [{
+      id: 'm_due2',
+      text: '喝水',
+      kind: 'reminder',
+      dueAt: new Date(Date.now() - 1000).toISOString(),
+      done: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      notifiedAt: null,
+      source: 'ui',
+      sessionId: null,
+    }],
+  }
+  const overlay = registrations.find(entry => entry.options.name === 'shell.overlay')
+  const view = overlay.options.inject().view
+  await view.refresh()
+  const tree = overlay.component({ view, t: key => key })
+  const components = []
+  walk(tree, node => { if (typeof node.type === 'function') components.push(node) })
+  const select = components.find(node => node.type.name === 'Select')
+  assert.ok(select, 'snooze uses the custom listbox')
+  let native = 0
+  walk(tree, node => { if (node.type === 'select') native += 1 })
+  assert.equal(native, 0)
+  const rendered = select.type({ ...select.props, t: key => key })
+  assert.equal(rendered.type, 'div')
 })
 
 for (const dispose of disposers.splice(0)) {

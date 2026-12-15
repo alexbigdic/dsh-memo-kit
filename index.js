@@ -6,6 +6,7 @@
  * API the Client half polls. The Client half owns every pixel.
  */
 
+import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -13,7 +14,9 @@ import {
   MemoStore,
   cleanText,
   detectCapture,
+  dueForSystemNotify,
   messageText,
+  normalizeRepeat,
   parseWhen,
   result,
 } from './lib/core.js'
@@ -33,6 +36,7 @@ const PROMPT_TEXT = `## Memo list and reminders
 A durable memo list records only the user's explicit work items and reminders; the \`memo_*\` tools read and write it.
 - Call \`memo_add\` only when the user explicitly asks you to remember something, add a memo, or be reminded. Do not create memos from ordinary requests, task plans, progress reports, or your own summaries.
 - Pass the user's own time words to \`remind_at\` (\`明天下午三点\`, \`30分钟后\`, \`2026-12-09T09:00:00+08:00\`); the Host parses natural language and pops the reminder up in the GUI when it is due. Without a time the item is a plain memo.
+- Repeating phrases (\`每天\`, \`每周一\`, \`每月1号\`) or \`repeat\` make a reminder recur; \`memo_search\` finds records by text or tag.
 - Call \`memo_list\` before answering questions about pending items, and \`memo_update\` or \`memo_remove\` when the user completes, changes, or drops one.
 - Record one item per distinct thing, keep \`text\` short and self-contained, and never store passwords, tokens, or other secrets.`
 
@@ -48,6 +52,7 @@ export function apply(ctx, config = {}) {
     retentionDays: settings.retentionDays,
     dedupeMinutes: settings.dedupeMinutes,
     snoozeMinutes: settings.snoozeMinutes,
+    snoozePresets: settings.snoozePresets,
     logger: ctx.logger,
   })
 
@@ -57,6 +62,8 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.tools.register(toolList(store)), 'dsh-memo-kit: memo_list')
   ctx.effect(() => ctx.tools.register(toolUpdate(store)), 'dsh-memo-kit: memo_update')
   ctx.effect(() => ctx.tools.register(toolRemove(store)), 'dsh-memo-kit: memo_remove')
+  ctx.effect(() => ctx.tools.register(toolGet(store)), 'dsh-memo-kit: memo_get')
+  ctx.effect(() => ctx.tools.register(toolSearch(store)), 'dsh-memo-kit: memo_search')
 
   ctx.effect(() => ctx.systemPrompt.section({
     name: 'plugin:memo',
@@ -76,6 +83,8 @@ export function apply(ctx, config = {}) {
       }
     }), 'dsh-memo: session capture')
   }
+
+  if (settings.systemNotify) startSystemNotifier(ctx, store, settings)
 
   /* -------------------------------------------------------------- API -- */
 
@@ -98,13 +107,19 @@ function resolveSettings(config, ctx) {
   const dataDir = typeof config?.dataDir === 'string' && config.dataDir !== ''
     ? config.dataDir
     : join(home, 'memo')
+  const snoozeMinutes = clampInt(config?.snoozeMinutes, 1, 1440, 10)
+  const snoozePresets = Array.isArray(config?.snoozePresets)
+    ? config.snoozePresets.map(value => clampInt(value, 1, 10080, snoozeMinutes)).filter((value, index, list) => list.indexOf(value) === index).slice(0, 4)
+    : [snoozeMinutes, 60, 1440]
   return {
     file: join(dataDir, 'memos.json'),
     autoCapture: config?.autoCapture !== false,
+    systemNotify: config?.systemNotify !== false,
     maxText: clampInt(config?.maxText, 40, 4000, MAX_TEXT),
     retentionDays: clampInt(config?.retentionDays, 1, 3650, 90),
     dedupeMinutes: clampInt(config?.dedupeMinutes, 0, 1440, 10),
-    snoozeMinutes: clampInt(config?.snoozeMinutes, 1, 1440, 10),
+    snoozeMinutes,
+    snoozePresets: snoozePresets.length > 0 ? snoozePresets : [snoozeMinutes],
   }
 }
 
@@ -143,6 +158,16 @@ function toolAdd(store) {
           enum: ['memo', 'reminder'],
           description: 'Defaults to memo, and to reminder whenever remind_at is set.',
         },
+        repeat: {
+          type: 'string',
+          enum: ['none', 'daily', 'weekly', 'monthly', 'yearly'],
+          description: 'Repeat rule for a reminder; omit to keep it one-shot. A repeating phrase in remind_at (每天/每周一/每月) is honored too.',
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional labels; inline #tags in text are extracted automatically.',
+        },
       },
       required: ['text'],
       additionalProperties: false,
@@ -153,14 +178,18 @@ function toolAdd(store) {
       if (text === '') throw new Error('memo_add: text must be a non-empty string')
       const remindAt = typeof args?.remind_at === 'string' ? args.remind_at.trim() : ''
       let dueAt = null
+      let repeat = null
       if (remindAt !== '') {
         const parsed = parseWhen(remindAt, Date.now())
         if (parsed === null) throw new Error(`memo_add: could not understand remind_at "${remindAt}"; pass ISO 8601 or a plain phrase like 明天上午9点`)
         dueAt = parsed.date.toISOString()
+        repeat = parsed.repeat ?? null
       }
+      if (typeof args?.repeat === 'string') repeat = normalizeRepeat(args.repeat)
       const kind = args?.kind === 'reminder' ? 'reminder' : 'memo'
       const sessionId = exec?.agent?.session?.id
-      const added = store.add({ text, dueAt, kind, source: 'tool', sessionId }, Date.now())
+      const tags = Array.isArray(args?.tags) ? args.tags : undefined
+      const added = store.add({ text, dueAt, kind, repeat, tags, source: 'tool', sessionId }, Date.now())
       const item = added.item
       const fields = describeItem(item)
       return result(true, added.deduped
@@ -187,6 +216,13 @@ function toolList(store) {
           enum: ['all', 'memo', 'reminder'],
           description: 'Filter by record kind. Defaults to all.',
         },
+        search: { type: 'string', description: 'Case-insensitive text or tag filter.' },
+        tag: { type: 'string', description: 'Only records carrying this tag.' },
+        due: {
+          type: 'string',
+          enum: ['any', 'overdue', 'today', 'tomorrow', 'week', 'none'],
+          description: 'Filter by due window. Defaults to any.',
+        },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum records to return. Defaults to 20.' },
       },
       additionalProperties: false,
@@ -195,10 +231,17 @@ function toolList(store) {
     async execute(args) {
       const status = args?.status === 'done' || args?.status === 'all' ? args.status : 'open'
       const kind = args?.kind === 'memo' || args?.kind === 'reminder' ? args.kind : 'all'
+      const search = typeof args?.search === 'string' ? args.search.trim().toLowerCase() : ''
+      const tag = typeof args?.tag === 'string' ? args.tag.trim().toLowerCase() : ''
+      const due = ['overdue', 'today', 'tomorrow', 'week', 'none'].includes(args?.due) ? args.due : 'any'
       const limit = clampInt(args?.limit, 1, 50, 20)
-      const items = store.items
+      const now = Date.now()
+      const items = store.visibleItems()
         .filter(item => status === 'all' || (status === 'done' ? item.done : !item.done))
         .filter(item => kind === 'all' || item.kind === kind)
+        .filter(item => search === '' || item.text.toLowerCase().includes(search) || item.tags.some(value => value.includes(search)))
+        .filter(item => tag === '' || item.tags.includes(tag))
+        .filter(item => due === 'any' || matchesDue(item, due, now))
         .sort(sortForDisplay)
       if (items.length === 0) return result(true, `No ${status === 'all' ? '' : `${status} `}${kind === 'all' ? '' : `${kind} `}records.`.replace(/\s+/g, ' '))
       const lines = items.slice(0, limit).map(item => `- ${describeItem(item)}`)
@@ -222,6 +265,12 @@ function toolUpdate(store) {
           description: 'New reminder time, as ISO 8601 or plain words; pass an empty string to clear the reminder.',
         },
         done: { type: 'boolean', description: 'true marks it complete, false reopens it.' },
+        repeat: {
+          type: 'string',
+          enum: ['none', 'daily', 'weekly', 'monthly', 'yearly'],
+          description: 'Replace the repeat rule; none clears it.',
+        },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Replace the record tags.' },
       },
       required: ['id'],
       additionalProperties: false,
@@ -241,6 +290,8 @@ function toolUpdate(store) {
         }
       }
       if (typeof args?.done === 'boolean') patch.done = args.done
+      if (typeof args?.repeat === 'string') patch.repeat = normalizeRepeat(args.repeat)
+      if (Array.isArray(args?.tags)) patch.tags = args.tags
       const item = store.update(id, patch, Date.now())
       if (item === undefined) throw new Error(`memo_update: no record with id "${id}"`)
       return result(true, `Updated: ${describeItem(item)}`)
@@ -268,11 +319,82 @@ function toolRemove(store) {
   }
 }
 
+function toolGet(store) {
+  return {
+    name: 'memo_get',
+    description: 'Read one memo or reminder by id, including its repeat rule, tags and state.',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Record id returned by memo_add or memo_list.' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args) {
+      const id = typeof args?.id === 'string' ? args.id : ''
+      if (id === '') throw new Error('memo_get: id is required')
+      const item = store.visibleItems().find(candidate => candidate.id === id)
+      if (item === undefined) throw new Error(`memo_get: no record with id "${id}"`)
+      return result(true, describeItem(item))
+    },
+  }
+}
+
+function toolSearch(store) {
+  return {
+    name: 'memo_search',
+    description: 'Search the user\'s memos and reminders by text or tag.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Text or tag to look for.' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum records to return. Defaults to 20.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args) {
+      const query = typeof args?.query === 'string' ? args.query.trim().toLowerCase() : ''
+      if (query === '') throw new Error('memo_search: query is required')
+      const limit = clampInt(args?.limit, 1, 50, 20)
+      const items = store.visibleItems()
+        .filter(item => item.text.toLowerCase().includes(query) || item.tags.some(tag => tag.includes(query)))
+        .sort(sortForDisplay)
+      if (items.length === 0) return result(true, `No records match "${query}".`)
+      const lines = items.slice(0, limit).map(item => `- ${describeItem(item)}`)
+      const more = items.length > limit ? `\n(${items.length - limit} more; narrow the query.)` : ''
+      return result(true, `${items.length} match${items.length === 1 ? '' : 'es'}${more}\n${lines.join('\n')}`)
+    },
+  }
+}
+
 function describeItem(item) {
   const state = item.done ? 'done' : 'open'
   const when = item.dueAt === null ? '' : ` due ${item.dueAt}`
+  const repeat = item.repeat === null ? '' : ` repeats every ${item.repeat.interval} ${item.repeat.unit}`
+  const tags = item.tags.length === 0 ? '' : ` #${item.tags.join(' #')}`
   const origin = item.source === 'auto' ? ' (captured from chat)' : ''
-  return `${item.id} [${item.kind}, ${state}${when}] ${item.text}${origin}`
+  return `${item.id} [${item.kind}, ${state}${when}${repeat}] ${item.text}${tags}${origin}`
+}
+
+function matchesDue(item, due, now) {
+  if (due === 'none') return item.dueAt === null
+  if (item.dueAt === null) return false
+  const at = Date.parse(item.dueAt)
+  if (!Number.isFinite(at)) return false
+  if (due === 'overdue') return at <= now
+  const start = new Date(now)
+  start.setHours(0, 0, 0, 0)
+  const end = new Date(start)
+  end.setDate(end.getDate() + 1)
+  if (due === 'tomorrow') {
+    start.setDate(start.getDate() + 1)
+    end.setDate(end.getDate() + 1)
+  } else if (due === 'week') {
+    end.setDate(end.getDate() + 7)
+  }
+  return at >= start.getTime() && at < end.getTime()
 }
 
 function sortForDisplay(left, right) {
@@ -300,9 +422,46 @@ function captureFromEvent(store, settings, session, event) {
     text: captured.text,
     dueAt: captured.dueAt,
     kind: captured.kind,
+    repeat: captured.repeat,
     source: 'auto',
     sessionId: session?.id,
   }, Date.now())
+}
+
+/* ------------------------------------------------------------- notifier -- */
+
+/** Poll due reminders and raise an OS notification while the server runs. */
+function startSystemNotifier(ctx, store, settings) {
+  if (process.platform !== 'darwin') return
+  const tick = () => {
+    try {
+      notifyDueSystem(store)
+    } catch (error) {
+      ctx.logger?.warn?.(`memo system notifier failed: ${errorMessage(error)}`)
+    }
+  }
+  const timer = setInterval(tick, 30_000)
+  if (typeof timer.unref === 'function') timer.unref()
+  ctx.effect(() => () => clearInterval(timer), 'dsh-memo: system notifier')
+  tick()
+}
+
+function notifyDueSystem(store) {
+  const due = dueForSystemNotify(store.items, Date.now()).slice(0, 3)
+  if (due.length === 0) return
+  for (const item of due) sendDarwinNotification(item.text)
+  store.markSystemNotified(due.map(item => item.id), Date.now())
+}
+
+function sendDarwinNotification(text) {
+  const escape = value => String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+  const body = String(text ?? '').slice(0, 200)
+  execFile(
+    'osascript',
+    ['-e', `display notification "${escape(body)}" with title "备忘提醒"`],
+    { timeout: 5000 },
+    () => { /* notifications are best effort */ },
+  )
 }
 
 /* ------------------------------------------------------------------ API -- */
@@ -315,7 +474,48 @@ function handleApi(store, settings, request, response) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         return reply(response, 405, { ok: false, error: { code: 'method-not-allowed', message: 'GET only' } })
       }
-      return reply(response, 200, { ok: true, state: store.snapshot(Date.now()) })
+      const afterRaw = url.searchParams.get('after')
+      const after = afterRaw === null ? null : Number(afterRaw)
+      const wait = url.searchParams.get('wait') === '1' && request.method === 'GET'
+      if (!wait || after === null || !Number.isFinite(after) || after !== store.revision) {
+        return reply(response, 200, { ok: true, state: store.snapshot(Date.now()) })
+      }
+      let finished = false
+      let unsubscribe = () => {}
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        unsubscribe()
+        reply(response, 200, { ok: true, state: store.snapshot(Date.now()) })
+      }
+      const timer = setTimeout(finish, 25_000)
+      unsubscribe = store.subscribe(finish)
+      response.on('close', () => {
+        finished = true
+        clearTimeout(timer)
+        unsubscribe()
+      })
+      return undefined
+    }
+    if (tail === '/export' || tail === '/export/') {
+      if (request.method !== 'GET') {
+        return reply(response, 405, { ok: false, error: { code: 'method-not-allowed', message: 'GET only' } })
+      }
+      const document = {
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        items: store.visibleItems(),
+      }
+      const stamp = new Date().toISOString().slice(0, 10)
+      response.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-disposition': `attachment; filename="memos-${stamp}.json"`,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      })
+      response.end(JSON.stringify(document, null, 2))
+      return undefined
     }
     if (tail === '/op' || tail === '/op/') {
       if (request.method !== 'POST') {
@@ -346,7 +546,16 @@ function dispatch(store, settings, payload) {
     const text = cleanText(payload?.text, store.maxText)
     if (text === '') throw new Error('text is required')
     const when = typeof payload?.due_at === 'string' && payload.due_at !== '' ? normalizeDueField(payload.due_at) : null
-    store.add({ text, dueAt: when, kind: when === null && payload?.kind === 'reminder' ? 'reminder' : 'memo', source: 'ui' }, now)
+    const repeat = typeof payload?.repeat === 'string' ? normalizeRepeat(payload.repeat) : null
+    const tags = Array.isArray(payload?.tags) ? payload.tags : undefined
+    store.add({
+      text,
+      dueAt: when,
+      kind: when === null && payload?.kind === 'reminder' ? 'reminder' : 'memo',
+      repeat,
+      tags,
+      source: 'ui',
+    }, now)
   } else if (op === 'update') {
     const id = requireId(payload)
     const patch = {}
@@ -355,15 +564,21 @@ function dispatch(store, settings, payload) {
       patch.dueAt = payload.due_at === null || payload.due_at === '' ? null : normalizeDueField(payload.due_at)
     }
     if (typeof payload?.done === 'boolean') patch.done = payload.done
+    if (typeof payload?.repeat === 'string') patch.repeat = normalizeRepeat(payload.repeat)
+    if (Array.isArray(payload?.tags)) patch.tags = payload.tags
+    if (payload?.deleted === false) patch.deleted = false
     if (store.update(id, patch, now) === undefined) throw new Error(`no record with id "${id}"`)
   } else if (op === 'toggle') {
     const id = requireId(payload)
-    const item = store.items.find(candidate => candidate.id === id)
+    const item = store.visibleItems().find(candidate => candidate.id === id)
     if (item === undefined) throw new Error(`no record with id "${id}"`)
     store.update(id, { done: !item.done }, now)
   } else if (op === 'remove') {
     const id = requireId(payload)
     if (!store.remove(id, now)) throw new Error(`no record with id "${id}"`)
+  } else if (op === 'restore') {
+    const id = requireId(payload)
+    if (!store.restore(id, now)) throw new Error(`no removed record with id "${id}"`)
   } else if (op === 'ack') {
     const ids = Array.isArray(payload?.ids) ? payload.ids : (typeof payload?.id === 'string' ? [payload.id] : [])
     store.ack(ids, now)
@@ -377,10 +592,57 @@ function dispatch(store, settings, payload) {
       kind: 'reminder',
       source: 'ui',
     }, now)
+  } else if (op === 'dismissCapture') {
+    store.dismissCapture(now)
+  } else if (op === 'undoCapture') {
+    store.undoCapture(now)
+  } else if (op === 'import') {
+    importItems(store, payload, now)
   } else {
     throw new Error(`unknown op "${String(op)}"`)
   }
-  return store.snapshot(Date.now(), settings)
+  return store.snapshot(Date.now())
+}
+
+/** Merge an exported document into the store, newest record per id wins. */
+function importItems(store, payload, now) {
+  const source = payload?.data ?? payload
+  const items = Array.isArray(source?.items) ? source.items : Array.isArray(source) ? source : null
+  if (items === null) throw new Error('import: expected an exported memo document with an items array')
+  if (items.length > 1000) throw new Error('import: at most 1000 records')
+  let added = 0
+  let merged = 0
+  for (const raw of items) {
+    if (raw === null || typeof raw !== 'object' || typeof raw.text !== 'string') continue
+    const text = cleanText(raw.text, store.maxText)
+    if (text === '') continue
+    const existing = typeof raw.id === 'string'
+      ? store.visibleItems().find(item => item.id === raw.id)
+      : undefined
+    if (existing !== undefined) {
+      const updatedAt = Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0
+      if (updatedAt <= existing.updatedAt) continue
+      store.update(existing.id, {
+        text,
+        dueAt: raw.dueAt ?? null,
+        done: raw.done === true,
+        repeat: raw.repeat ?? null,
+        tags: Array.isArray(raw.tags) ? raw.tags : [],
+      }, now)
+      merged += 1
+      continue
+    }
+    store.add({
+      text,
+      dueAt: raw.dueAt ?? null,
+      kind: raw.kind === 'reminder' ? 'reminder' : 'memo',
+      repeat: raw.repeat ?? null,
+      tags: Array.isArray(raw.tags) ? raw.tags : undefined,
+      source: 'ui',
+    }, now)
+    added += 1
+  }
+  store.logger?.info?.(`memo import: ${added} added, ${merged} merged`)
 }
 
 function requireId(payload) {

@@ -52,6 +52,7 @@ function fakeResponse() {
       this.headers = headers
       return this
     },
+    on() {},
     end(chunk) {
       this.body = typeof chunk === 'string' ? chunk : String(chunk ?? '')
       this.writableEnded = true
@@ -125,8 +126,8 @@ const harness = createHarness()
 apply(harness.ctx, {})
 const { tools, sections, listeners, routes } = harness.state
 
-await test('registers the four tools and the prompt section', () => {
-  assert.deepEqual([...tools.keys()].sort(), ['memo_add', 'memo_list', 'memo_remove', 'memo_update'])
+await test('registers the six tools and the prompt section', () => {
+  assert.deepEqual([...tools.keys()].sort(), ['memo_add', 'memo_get', 'memo_list', 'memo_remove', 'memo_search', 'memo_update'])
   assert.equal(sections.length, 1)
   assert.equal(sections[0].name, 'plugin:memo')
   assert.ok(sections[0].text.includes('memo_add'))
@@ -235,6 +236,7 @@ await test('GET /memo/api/state returns the snapshot', async () => {
   const body = await settle(response)
   assert.equal(body.ok, true)
   assert.ok(Array.isArray(body.state.items))
+  assert.ok(Array.isArray(body.state.trash))
   assert.ok(body.state.items.length >= 1)
 })
 
@@ -278,6 +280,135 @@ await test('POST /memo/api/op undoes a toggle and reports bad input', async () =
   const bad = await settle(badResponse)
   assert.equal(bad.ok, false)
   assert.equal(badResponse.statusCode, 400)
+})
+
+await test('memo_add stores repeat and tags; memo_get, memo_search and memo_list find them', async () => {
+  const added = await tools.get('memo_add').execute({
+    text: '每天站会',
+    remind_at: '明天上午9点',
+    repeat: 'daily',
+    tags: ['work', 'standup'],
+  }, {})
+  assert.match(added.message, /Recorded reminder/)
+  const document = JSON.parse(readFileSync(join(dir, 'memo', 'memos.json'), 'utf8'))
+  const item = document.items.find(candidate => candidate.text === '每天站会')
+  assert.ok(item)
+  assert.equal(item.repeat.unit, 'day')
+  assert.deepEqual(item.tags, ['work', 'standup'])
+
+  const got = await tools.get('memo_get').execute({ id: item.id }, {})
+  assert.match(got.message, /每天站会/)
+  const searched = await tools.get('memo_search').execute({ query: '站会' }, {})
+  assert.match(searched.message, /每天站会/)
+  const tagged = await tools.get('memo_list').execute({ tag: 'standup' }, {})
+  assert.match(tagged.message, /每天站会/)
+  const dueToday = await tools.get('memo_list').execute({ due: 'tomorrow' }, {})
+  assert.match(dueToday.message, /每天站会/)
+})
+
+await test('memo_list filters by due window and search text', async () => {
+  const past = new Date(Date.now() - 2 * 3_600_000).toISOString()
+  const added = await tools.get('memo_add').execute({ text: '逾期的对账提醒', remind_at: past }, {})
+  assert.match(added.message, /Recorded reminder/)
+  const overdue = await tools.get('memo_list').execute({ due: 'overdue' }, {})
+  assert.match(overdue.message, /逾期的对账提醒/)
+  const searched = await tools.get('memo_list').execute({ search: '对账' }, {})
+  assert.match(searched.message, /逾期的对账提醒/)
+  const withoutTime = await tools.get('memo_list').execute({ due: 'none' }, {})
+  assert.doesNotMatch(withoutTime.message, /逾期的对账提醒/)
+})
+
+await test('POST /memo/api/op restores a soft-deleted record', async () => {
+  const route = routes[0]
+  const addResponse = fakeResponse()
+  route.handler(fakeRequest('POST', '/memo/api/op', JSON.stringify({ op: 'add', text: '待恢复记录' })), addResponse)
+  const added = await settle(addResponse)
+  const item = added.state.items.find(candidate => candidate.text === '待恢复记录')
+  const removeResponse = fakeResponse()
+  route.handler(fakeRequest('POST', '/memo/api/op', JSON.stringify({ op: 'remove', id: item.id })), removeResponse)
+  const removed = await settle(removeResponse)
+  assert.equal(removed.state.items.some(candidate => candidate.id === item.id), false)
+  const restoreResponse = fakeResponse()
+  route.handler(fakeRequest('POST', '/memo/api/op', JSON.stringify({ op: 'restore', id: item.id })), restoreResponse)
+  const restored = await settle(restoreResponse)
+  assert.equal(restored.state.items.some(candidate => candidate.id === item.id), true)
+})
+
+await test('capture toast can be dismissed and undone', async () => {
+  const handler = listeners.get('session/event')
+  handler({ id: 'session-capture', header: {} }, {
+    type: 'user/message',
+    data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我记一下：买牛奶和鸡蛋' }] },
+  })
+  const route = routes[0]
+  const stateResponse = fakeResponse()
+  route.handler(fakeRequest('GET', '/memo/api/state'), stateResponse)
+  const state = await settle(stateResponse)
+  assert.ok(state.state.capture)
+  assert.match(state.state.capture.item.text, /买牛奶和鸡蛋/)
+  const undoResponse = fakeResponse()
+  route.handler(fakeRequest('POST', '/memo/api/op', JSON.stringify({ op: 'undoCapture' })), undoResponse)
+  const undone = await settle(undoResponse)
+  assert.equal(undone.state.capture, null)
+  assert.equal(undone.state.items.some(candidate => candidate.text.includes('买牛奶和鸡蛋')), false)
+})
+
+await test('GET /memo/api/export downloads the visible records', async () => {
+  const route = routes[0]
+  const response = fakeResponse()
+  route.handler(fakeRequest('GET', '/memo/api/export'), response)
+  const document = await settle(response)
+  assert.equal(document.version, 2)
+  assert.ok(Array.isArray(document.items))
+  assert.ok(document.items.length >= 1)
+  assert.match(response.headers['content-disposition'], /attachment; filename="memos-/)
+
+  const rejected = fakeResponse()
+  route.handler(fakeRequest('POST', '/memo/api/export', '{}'), rejected)
+  const body = await settle(rejected)
+  assert.equal(body.ok, false)
+  assert.equal(rejected.statusCode, 405)
+})
+
+await test('POST /memo/api/op imports an exported document', async () => {
+  const route = routes[0]
+  const response = fakeResponse()
+  const payload = JSON.stringify({
+    op: 'import',
+    data: { version: 2, items: [{ text: '导入的备忘', tags: ['imported'], repeat: 'weekly' }] },
+  })
+  route.handler(fakeRequest('POST', '/memo/api/op', payload), response)
+  const body = await settle(response)
+  const item = body.state.items.find(candidate => candidate.text === '导入的备忘')
+  assert.ok(item)
+  assert.deepEqual(item.tags, ['imported'])
+  assert.equal(item.repeat.unit, 'week')
+})
+
+await test('GET /memo/api/state long-polls until a write wakes it', async () => {
+  const route = routes[0]
+  const stateResponse = fakeResponse()
+  route.handler(fakeRequest('GET', '/memo/api/state'), stateResponse)
+  const current = await settle(stateResponse)
+  const waiting = fakeResponse()
+  route.handler(fakeRequest('GET', `/memo/api/state?after=${current.state.revision}&wait=1`), waiting)
+  assert.equal(waiting.writableEnded, false)
+  const addResponse = fakeResponse()
+  route.handler(fakeRequest('POST', '/memo/api/op', JSON.stringify({ op: 'add', text: '长轮询触发' })), addResponse)
+  await settle(addResponse)
+  const body = await settle(waiting)
+  assert.equal(body.ok, true)
+  assert.ok(body.state.items.some(candidate => candidate.text === '长轮询触发'))
+})
+
+await test('restoring an unknown id is rejected as a bad request', async () => {
+  const route = routes[0]
+  const response = fakeResponse()
+  route.handler(fakeRequest('POST', '/memo/api/op', JSON.stringify({ op: 'restore', id: 'm_missing' })), response)
+  const body = await settle(response)
+  assert.equal(body.ok, false)
+  assert.equal(response.statusCode, 400)
+  assert.match(body.error.message, /no removed record/)
 })
 
 await test('unknown route and method are rejected', async () => {

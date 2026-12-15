@@ -1,6 +1,6 @@
 {
   "name": "dsh-memo-kit",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "description": "Memo list and reminders inside DeepSeek Harness: chat statements become saved memos, a due reminder pops up in the Web GUI, and the sidebar panel manages the list.",
   "type": "module",
   "license": "MIT",

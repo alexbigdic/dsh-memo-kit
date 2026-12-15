@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import {
   MemoStore,
   detectCapture,
+  extractTags,
+  nextOccurrence,
   parseWhen,
   similarText,
 } from '../lib/core.js'
@@ -203,11 +205,102 @@ test('similarText folds case and punctuation', () => {
   assert.equal(similarText('跟王总开会', '和王总开会'), false)
 })
 
+test('parses repeat phrases into a rule', () => {
+  const now = local(2026, 12, 8, 10, 0).getTime()
+  assert.deepEqual(parseWhen('每天9点', now).repeat, { unit: 'day', interval: 1 })
+  assert.deepEqual(parseWhen('每周一上午10点', now).repeat, { unit: 'week', interval: 1 })
+  assert.deepEqual(parseWhen('每两周开会', now).repeat, { unit: 'week', interval: 2 })
+  assert.deepEqual(parseWhen('每月1号', now).repeat, { unit: 'month', interval: 1 })
+  assert.equal(parseWhen('明天9点', now).repeat, null)
+})
+
+test('captures a repeating reminder from chat', () => {
+  const now = local(2026, 12, 8, 10, 0).getTime()
+  const captured = detectCapture('每天9点提醒我喝水', now)
+  assert.ok(captured)
+  assert.equal(captured.kind, 'reminder')
+  assert.deepEqual(captured.repeat, { unit: 'day', interval: 1 })
+  assert.ok(captured.dueAt)
+})
+
+test('monthly repeats clamp to the target month end', () => {
+  const due = new Date(2026, 0, 31, 9, 0).toISOString()
+  const next = new Date(nextOccurrence(due, { unit: 'month', interval: 1 }, new Date(2026, 0, 31, 10, 0).getTime()))
+  assert.equal(next.getMonth(), 1)
+  assert.equal(next.getDate(), 28)
+})
+
+test('yearly repeats clamp a leap day and keep the clock time', () => {
+  const due = new Date(2028, 1, 29, 9, 30).toISOString()
+  const next = new Date(nextOccurrence(due, { unit: 'year', interval: 1 }, new Date(2028, 2, 1).getTime()))
+  assert.equal(next.getFullYear(), 2029)
+  assert.equal(next.getMonth(), 1)
+  assert.equal(next.getDate(), 28)
+  assert.equal(next.getHours(), 9)
+  assert.equal(next.getMinutes(), 30)
+})
+
+test('extracts inline tags', () => {
+  assert.deepEqual(extractTags('开会 #Work #work #q3'), ['work', 'q3'])
+  assert.deepEqual(extractTags('没有标签'), [])
+})
+
+test('a repeating reminder advances on ack instead of closing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memo-test-'))
+  try {
+    const now = Date.now()
+    const store = new MemoStore(join(dir, 'memos.json'), {})
+    const added = store.add({ text: '喝水', dueAt: new Date(now - 60_000).toISOString(), repeat: 'daily' }, now)
+    assert.equal(store.snapshot(now).due.length, 1)
+    assert.equal(store.ack([added.item.id], now), 1)
+    const item = store.items.find(candidate => candidate.id === added.item.id)
+    assert.equal(item.notifiedAt, null)
+    assert.ok(Date.parse(item.dueAt) > now)
+    assert.equal(store.snapshot(now).due.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an automatic capture is offered for undo, then removable', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memo-test-'))
+  try {
+    const now = Date.now()
+    const store = new MemoStore(join(dir, 'memos.json'), {})
+    const added = store.add({ text: '买牛奶', source: 'auto' }, now)
+    assert.equal(store.snapshot(now).capture.item.id, added.item.id)
+    assert.equal(store.dismissCapture(now), true)
+    assert.equal(store.snapshot(now).capture, null)
+
+    const second = store.add({ text: '取快递', source: 'auto' }, now + 1)
+    assert.equal(store.undoCapture(now + 2), true)
+    assert.equal(store.items.some(item => item.id === second.item.id), false)
+    assert.equal(store.snapshot(now + 2).capture, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('two stores on one file do not lose writes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memo-test-'))
+  try {
+    const file = join(dir, 'memos.json')
+    const first = new MemoStore(file, {})
+    const second = new MemoStore(file, {})
+    first.add({ text: '第一条' }, Date.now())
+    second.add({ text: '第二条' }, Date.now())
+    const reopened = new MemoStore(file, {})
+    assert.equal(reopened.visibleItems().length, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('store round-trips, dedupes, acks, snoozes and removes', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-memo-test-'))
   const file = join(dir, 'memos.json')
   try {
-    const now = local(2026, 12, 8, 10, 0).getTime()
+    const now = Date.now()
     const store = new MemoStore(file, { dedupeMinutes: 10, snoozeMinutes: 5 })
 
     const first = store.add({ text: '跟王总确认预算', kind: 'memo', source: 'auto', sessionId: 's1' }, now)
@@ -234,14 +327,22 @@ test('store round-trips, dedupes, acks, snoozes and removes', () => {
     assert.equal(store.snapshot(now + 3 * 3_600_000).due.length, 0)
 
     assert.equal(store.remove(duplicate.item.id, now + 4 * 3_600_000), true)
-    assert.equal(store.items.length, 0)
+    assert.equal(store.visibleItems().length, 0)
+    const trashed = store.snapshot(now + 4 * 3_600_000)
+    assert.deepEqual(trashed.trash.map(item => item.id), [duplicate.item.id])
+    assert.equal(trashed.counts.deleted, 1)
+    assert.equal(store.restore(duplicate.item.id, now + 4 * 3_600_000 + 1_000), true)
+    assert.equal(store.visibleItems().length, 1)
+    assert.equal(store.snapshot(now + 4 * 3_600_000 + 1_000).trash.length, 0)
+    assert.equal(store.remove(duplicate.item.id, now + 5 * 3_600_000), true)
+    assert.equal(store.snapshot(now + 5 * 3_600_000 + 24 * 3_600_000 + 1).trash.length, 0, 'trash expires after 24h')
 
     const document = JSON.parse(readFileSync(file, 'utf8'))
-    assert.equal(document.version, 1)
+    assert.equal(document.version, 2)
     assert.equal(Array.isArray(document.items), true)
 
     const reopened = new MemoStore(file, {})
-    assert.equal(reopened.items.length, 0)
+    assert.equal(reopened.visibleItems().length, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
